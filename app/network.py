@@ -46,17 +46,19 @@ def _local_ipv4_addresses() -> list[str]:
 @router.get("/network")
 async def get_network_info(request: Request) -> dict[str, Any]:
     """The URLs this backend answers on, plus the rover's address."""
-    port = request.url.port or (443 if request.url.scheme == "https" else 80)
+    scheme = request.url.scheme
+    port = request.url.port or (443 if scheme == "https" else 80)
 
     urls: list[str] = []
     for address in _local_ipv4_addresses():
-        url = f"http://{address}:{port}"
+        url = f"{scheme}://{address}:{port}"
         if url not in urls:
             urls.append(url)
 
     # The loopback address, useful over a USB cable.
-    if f"http://127.0.0.1:{port}" not in urls:
-        urls.append(f"http://127.0.0.1:{port}")
+    loopback_url = f"{scheme}://127.0.0.1:{port}"
+    if loopback_url not in urls:
+        urls.append(loopback_url)
 
     console = urls[0] + "/console/console.html" if urls else None
     return {

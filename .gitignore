@@ -53,6 +53,10 @@ venv.bak/
 .coverage
 htmlcov/
 
+# Local demo TLS credentials (never commit development private keys/certificates)
+local-dev-key.pem
+local-dev-cert.pem
+
 # Logs
 logs/
 *.log

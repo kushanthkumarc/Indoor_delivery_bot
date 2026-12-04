@@ -73,19 +73,47 @@ dispatch/route sync still go through the backend for audit.
 
 Two supported demo paths (both local-only):
 
-1. **Live rover (Wi-Fi, SMART-MATE):** connect the laptop and the phone to the
-   rover's `SMART-MATE` access point. Set the backend's `ROBOT_IP` to the
-   rover address (default `192.168.4.1`) and the app's backend URL to the
-   laptop's address on that network (the backend reports candidates at
-   `GET /network`). The app's 3D twin reads the rover directly at
-   `http://192.168.4.1`.
-2. **Lab / USB tunnel (no rover Wi-Fi needed):** run the backend on the laptop,
-   connect the phone by USB, run `adb reverse tcp:8021 tcp:8021`, and set the
-   app backend URL to `http://127.0.0.1:8021`. For end-to-end motion/lifecycle
-   tests without hardware, point `ROBOT_IP` at `scripts/fake_rover.py`.
+1. **Live rover (Wi-Fi, SMART-MATE):** connect the laptop and phone to the
+   rover's `SMART-MATE` access point. The backend talks to the rover at
+   `ROBOT_BASE_URL=http://192.168.4.1`. Reserve `192.168.4.2` for the laptop,
+   run the backend with local HTTPS, install its development CA certificate on
+   the phone, then set the app endpoint to `https://192.168.4.2:8021`. `GET
+   /network` reports URLs using the listener's scheme. The app's native twin
+   reads the rover directly at `http://192.168.4.1`.
+2. **Lab / USB tunnel:** connect the phone by USB, run
+   `adb reverse tcp:8021 tcp:8021`, and set the app endpoint to
+   `http://127.0.0.1:8021`. For fake-rover tests, set
+   `ROBOT_BASE_URL=http://127.0.0.1:18080`.
 
-The app shows one-tap URL suggestions on the Server Settings screen and a
-Rover Link card in the Rover 3D Console to point the backend at a rover IP.
+### Local HTTPS for the Wi-Fi demo
+
+The Android app allows cleartext only to loopback/emulator hosts. For the
+laptop-on-`SMART-MATE` path, create a local certificate whose IP subjectAltName
+matches the laptop address; keep the private key outside source control:
+
+```powershell
+openssl req -x509 -newkey rsa:2048 -sha256 -nodes -days 365 `
+  -keyout local-dev-key.pem -out local-dev-cert.pem `
+  -subj "/CN=192.168.4.2" `
+  -addext "basicConstraints=critical,CA:TRUE" `
+  -addext "keyUsage=critical,digitalSignature,keyEncipherment,keyCertSign,cRLSign" `
+  -addext "extendedKeyUsage=serverAuth" `
+  -addext "subjectAltName=IP:192.168.4.2"
+```
+
+Install `local-dev-cert.pem` on the Android phone as a user CA certificate
+(Android Settings → Security → Install a certificate → CA certificate). The
+debug app trusts user CAs; release builds continue to trust system CAs only.
+Run the backend with TLS:
+
+```powershell
+uvicorn app.main:app --host 0.0.0.0 --port 8021 `
+  --ssl-certfile local-dev-cert.pem --ssl-keyfile local-dev-key.pem
+```
+
+If the laptop receives a different AP address, update the certificate SAN,
+Android debug trust host configuration, and app URL to that address. Never
+commit the private key.
 
 ## Demo scripts
 
