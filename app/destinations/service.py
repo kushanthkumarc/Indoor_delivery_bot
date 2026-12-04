@@ -212,16 +212,24 @@ async def list_destinations(
     db: AsyncSession,
     map_id: str | None = None,
     robot_id: str | None = None,
+    robot_ids: list[str] | None = None,
 ) -> list[Destination]:
-    """
-    Return all destinations, optionally filtered by map_id or robot_id
-    (Requirement 4.5).
-    """
+    """List map-backed and route-slot destinations within the requested scope."""
     stmt = select(Destination).order_by(Destination.created_at.asc())
     if map_id is not None:
         stmt = stmt.where(Destination.map_id == map_id)
     if robot_id is not None:
-        stmt = stmt.where(Destination.robot_id == robot_id)
+        map_ids = select(MappingSession.id).where(MappingSession.robot_id == robot_id)
+        stmt = stmt.where(
+            or_(Destination.robot_id == robot_id, Destination.map_id.in_(map_ids))
+        )
+    if robot_ids is not None:
+        if not robot_ids:
+            return []
+        map_ids = select(MappingSession.id).where(MappingSession.robot_id.in_(robot_ids))
+        stmt = stmt.where(
+            or_(Destination.robot_id.in_(robot_ids), Destination.map_id.in_(map_ids))
+        )
     result = await db.execute(stmt)
     return list(result.scalars().all())
 

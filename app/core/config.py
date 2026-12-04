@@ -106,8 +106,6 @@ class Settings(BaseSettings):
     ADMIN_EMAIL: EmailStr = "admin@example.com"
     ADMIN_PASSWORD: str = "change-me-admin-password"
 
-    # ROS transport is opt-in; cloud services should leave it disabled.
-    ROSBRIDGE_ENABLED: bool = False
     # Local operator-selected ROSBridge target. The admin connection endpoint
     # may replace this in memory for the current process only.
     ROSBRIDGE_URL: str = "ws://localhost:9090"
