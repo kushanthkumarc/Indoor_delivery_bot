@@ -25,6 +25,16 @@ def production_settings(**overrides):
     return config_module.Settings(**values)
 
 
+def test_legacy_simulation_values_in_env_do_not_break_settings(tmp_path):
+    legacy_env = tmp_path / ".env"
+    legacy_env.write_text(
+        "SIMULATION_MODE=false\nSIM_NAV_DELAY_S=5\nSIM_NAV_SUCCESS_RATE=0.9\nSIM_SLAM_HZ=10\nSIM_PATH=random_walk\n",
+        encoding="utf-8",
+    )
+
+    config_module.Settings(_env_file=legacy_env)
+
+
 def test_production_configuration_accepts_tls_and_rejects_unsafe_settings(monkeypatch):
     monkeypatch.delenv("RENDER", raising=False)
     monkeypatch.setattr(config_module, "settings", production_settings())

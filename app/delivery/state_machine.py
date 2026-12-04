@@ -35,6 +35,11 @@ def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def _source_id(delivery: Delivery) -> str | None:
+    source_id = delivery.source_destination_id or delivery.source_id
+    return str(source_id) if source_id else None
+
+
 class DeliveryStateMachine:
     """State transitions are committed before awaiting navigation results."""
 
@@ -54,11 +59,12 @@ class DeliveryStateMachine:
                 delivery = await self._get_delivery(db, delivery_id, lock=True)
                 if delivery is None:
                     raise ValueError("Delivery not found")
-                expected = DeliveryStatus.GO_TO_DESTINATION if loading_confirmed or not delivery.source_id else DeliveryStatus.GO_TO_SOURCE
+                source_id = _source_id(delivery)
+                expected = DeliveryStatus.GO_TO_DESTINATION if loading_confirmed or not source_id else DeliveryStatus.GO_TO_SOURCE
                 required = DeliveryStatus.AT_SOURCE if loading_confirmed else DeliveryStatus.IDLE
                 if delivery.status == expected and delivery.nav_goal_id:
                     return delivery
-                if delivery.status != required or (loading_confirmed and not delivery.source_id):
+                if delivery.status != required or (loading_confirmed and not source_id):
                     raise InvalidTransitionError(f"Cannot dispatch delivery in state {delivery.status.value}")
                 destination = await self._get_destination(db, delivery.destination_id)
                 if destination is None:
@@ -93,8 +99,8 @@ class DeliveryStateMachine:
                 if map_result.scalar_one_or_none() is None:
                     raise InvalidTransitionError("Destination map is not a finished map for this robot")
                 target = destination
-                if delivery.source_id:
-                    source = await self._get_destination(db, delivery.source_id)
+                if source_id:
+                    source = await self._get_destination(db, source_id)
                     if source is None or source.map_id != destination.map_id or source.id == destination.id:
                         raise InvalidTransitionError("Pickup and destination must be distinct locations on the same finished map")
                     if not loading_confirmed:
@@ -122,7 +128,7 @@ class DeliveryStateMachine:
                     raise ValueError("Delivery not found")
                 if delivery.status != DeliveryStatus.ARRIVED:
                     raise InvalidTransitionError(f"Cannot confirm pickup in state {delivery.status.value}")
-                if delivery.source_id:
+                if _source_id(delivery):
                     # Explicit source-to-destination requests finish on receipt.
                     # No return journey is implied by confirming the package.
                     await self.record_source_receipt(db, delivery, user_id)
@@ -238,7 +244,7 @@ class DeliveryStateMachine:
 
         Caller must hold the delivery row lock and commit the transaction.
         """
-        if not delivery.source_id or delivery.status != DeliveryStatus.ARRIVED:
+        if not _source_id(delivery) or delivery.status != DeliveryStatus.ARRIVED:
             raise InvalidTransitionError("Package receipt requires a source-based delivery in ARRIVED")
         delivery.delivered_at = _utcnow()
         delivery.completed_at = delivery.delivered_at

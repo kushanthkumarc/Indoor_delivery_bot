@@ -36,7 +36,7 @@ from app.db.models import (
     UserRole,
 )
 from app.db.redis import get_redis
-from app.db.session import AsyncSessionLocal, get_db
+from app.db.session import get_db
 from app.dashboard.service import RobotStatusService, status_service
 from app.dashboard.ws_hub import DashboardWSHub, hub
 from app.gateway.protocol import MessageOrderGuard, PROTOCOL_VERSION, TelemetryPayload, parse_envelope
@@ -218,6 +218,8 @@ async def _ws_auth(
     if expires_at <= int(time.time()):
         await websocket.close(code=4001)
         return None
+
+    from app.db.session import AsyncSessionLocal
 
     try:
         async with AsyncSessionLocal() as db:

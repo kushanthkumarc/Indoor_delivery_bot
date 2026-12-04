@@ -441,7 +441,7 @@ async def refresh_token(
     except HTTPException:
         raise
     except Exception:
-        logger.warning("Token blacklist unavailable during refresh; continuing")
+        raise HTTPException(status_code=503, detail={"error": "AUTH_UNAVAILABLE"}) from None
 
     user_id: str = payload["sub"]
 
@@ -460,7 +460,7 @@ async def refresh_token(
     try:
         await blacklist_token(redis, jti, remaining_ttl)
     except Exception:
-        logger.warning("Token blacklist unavailable; old refresh token not revoked")
+        raise HTTPException(status_code=503, detail={"error": "AUTH_UNAVAILABLE"}) from None
 
     new_access = create_access_token(str(user.id), user.email, user.role.value, session_id)
     new_refresh, _new_jti = create_refresh_token(str(user.id), session_id)

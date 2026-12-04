@@ -361,7 +361,8 @@ class RobotStatusService:
                     )
                     await self._broadcast_freshness(str(robot.id), "OFFLINE", robot.last_seen)
                 elif robot.last_seen:
-                    if (robot.platform or "ESP32").upper() == "ESP32":
+                    platform = getattr(robot, "platform", None)
+                    if platform and platform.upper() == "ESP32":
                         freshness = "ONLINE"
                     else:
                         freshness = self.connection_freshness(str(robot.id), robot.last_seen, now)

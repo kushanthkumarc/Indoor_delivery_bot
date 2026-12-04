@@ -57,6 +57,7 @@ class Settings(BaseSettings):
         env_file=".env",
         env_file_encoding="utf-8",
         case_sensitive=False,
+        extra="ignore",
     )
 
     # Database
@@ -97,9 +98,8 @@ class Settings(BaseSettings):
     # backend decide from the platform of the configured rover.
     ROSBRIDGE_ENABLED: bool | None = None
 
-    # Demo resilience. Set RATE_LIMIT_FAIL_OPEN=false for production so a
-    # dead Redis fails closed instead of allowing logins.
-    RATE_LIMIT_FAIL_OPEN: bool = True
+    # Authentication fails closed by default when its rate limiter is unavailable.
+    RATE_LIMIT_FAIL_OPEN: bool = False
     COOKIE_SECURE: bool = False
 
     # First admin seeding

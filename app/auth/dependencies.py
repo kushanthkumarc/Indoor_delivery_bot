@@ -94,7 +94,37 @@ async def get_current_session(
             detail={"error": "ACCOUNT_DISABLED"},
         )
 
-    return user
+    return AuthenticatedSession(
+        user=user,
+        session_id=session_id,
+        expires_at=expires_at,
+    )
+
+
+async def get_current_user(
+    session: Annotated[AuthenticatedSession, Depends(get_current_session)],
+) -> User:
+    """Compatibility dependency for handlers that need only the user."""
+    return session.user
+
+
+def require_session_role(*roles: UserRole):
+    """Role check that retains session metadata for WebSocket lifecycle checks."""
+    allowed = set(roles)
+    if UserRole.ADMIN in allowed:
+        allowed.add(UserRole.SUPER_ADMIN)
+
+    async def _check(
+        session: Annotated[AuthenticatedSession, Depends(get_current_session)],
+    ) -> AuthenticatedSession:
+        if session.user.role not in allowed:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={"error": "FORBIDDEN"},
+            )
+        return session
+
+    return _check
 
 
 def is_admin_role(role: UserRole | str | None) -> bool:

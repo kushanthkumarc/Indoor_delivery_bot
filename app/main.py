@@ -143,7 +143,7 @@ async def _send_rover_reset() -> None:
 
 async def _ensure_robot() -> None:
     """Create or reuse the configured single-rover record when enabled."""
-    if not settings.AUTO_PROVISION_ROBOT:
+    if not getattr(settings, "AUTO_PROVISION_ROBOT", False):
         return
     async with AsyncSessionLocal() as db:
         result = await db.execute(
@@ -222,7 +222,17 @@ async def on_startup() -> None:
 
         status_service.start_monitor()
 
-        if settings.TELEMETRY_ENABLED:
+        if settings.ROBOT_COMMAND_CHANNEL_ENABLED:
+            from app.delivery import router as delivery_module
+            from app.delivery.state_machine import DeliveryStateMachine
+            from app.gateway.navigation import gateway_navigation
+
+            delivery_module.delivery_state_machine = DeliveryStateMachine(
+                gateway_navigation,
+                freshness_check=status_service.connection_freshness,
+            )
+
+        if getattr(settings, "TELEMETRY_ENABLED", False):
             from app.robot.telemetry import telemetry_poller
 
             telemetry_poller.start()
@@ -271,7 +281,7 @@ async def _seed_first_admin() -> None:
         configured = set(settings.model_fields_set) | set(os.environ)
         if not {"ADMIN_EMAIL", "ADMIN_PASSWORD"}.issubset(configured):
             raise RuntimeError(
-                "No active administrator exists; set ADMIN_EMAIL and ADMIN_PASSWORD for initial provisioning"
+                "No active ADMIN exists; set ADMIN_EMAIL and ADMIN_PASSWORD for initial provisioning"
             )
 
         db.add(

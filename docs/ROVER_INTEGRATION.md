@@ -4,8 +4,10 @@ The rover is one physical ESP32 (`SMART-MATE` hotspot, `http://192.168.4.1`).
 It is **open loop**: it replays a saved, timed route. It has no encoders, no
 IMU, no battery sensor and no camera in this build.
 
-The backend is the only component that talks to the ESP32. The Android app
-never talks to the rover directly; it talks to this backend.
+The backend owns authentication, delivery state, audited commands, and route
+sync. The Android app talks to the backend for those operations. Its native 3D
+twin makes read-only requests to `/api/status` and `/api/map?i=` directly when
+the phone is on the rover's Wi-Fi.
 
 ## The pieces
 
@@ -40,9 +42,11 @@ Reported: state, mode, front and side distance, obstacle threshold, pose
 (dead reckoning), saved routes, delivery block, QR checkpoint room, counters,
 uptime, free heap.
 
-Never reported: battery level (no sensor), encoder position, verified
-physical safety, camera frames (no ESP32-CAM in this build), or a confirmed
-motor stop. `physical_execution_confirmed` is always `false`.
+Never reported by this backend: battery level (no sensor), encoder position,
+verified physical safety, camera-based delivery proof, or a confirmed motor
+stop. The firmware repository has an optional ESP32-CAM sketch, but camera
+presence and operation are not assumed by this delivery integration.
+`physical_execution_confirmed` is always `false`.
 
 ## The 3D console
 

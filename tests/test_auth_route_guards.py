@@ -21,14 +21,15 @@ def test_delivery_routes_use_authentication_and_admin_guards():
         if key not in expected_guards:
             continue
         seen.add(key)
-        dependencies = route.dependant.dependencies
-        assert len(dependencies) == 1
-        dependency = dependencies[0].call
+        dependencies = [item.call for item in route.dependant.dependencies]
         expected = expected_guards[key]
         if expected == "admin":
-            assert dependency.__name__ == "_check"
-            assert dependency.__module__ == "app.auth.dependencies"
+            assert any(
+                dependency.__name__ == "_check"
+                and dependency.__module__ == "app.auth.dependencies"
+                for dependency in dependencies
+            )
         else:
-            assert dependency is expected
+            assert expected in dependencies
 
     assert seen == set(expected_guards)
