@@ -22,6 +22,7 @@ from app.db.models import (
     EventSeverity,
     MappingSession,
     MappingSessionStatus,
+    Robot,
 )
 from app.events.service import log_event
 
@@ -64,6 +65,15 @@ class InvalidCoordinatesError(ValueError):
 
 class MapNotFoundError(ValueError):
     """Raised when the referenced map_id is not a finished mapping session."""
+    pass
+
+
+class RouteSlotConflictError(ValueError):
+    """Raised when a robot already has a destination for that route slot."""
+    pass
+
+
+class RobotNotFoundError(ValueError):
     pass
 
 
@@ -125,21 +135,50 @@ async def create_destination(
     db: AsyncSession,
     *,
     name: str,
-    map_id: str,
-    x: float,
-    y: float,
-    theta: float,
+    map_id: str | None = None,
+    x: float = 0.0,
+    y: float = 0.0,
+    theta: float = 0.0,
     is_home: bool = False,
+    robot_id: str | None = None,
+    route_slot: int | None = None,
     user_id: str | None = None,
 ) -> Destination:
     """
-    Create a new destination after validating coordinates (Requirements 4.1, 4.2).
+    Create a destination.
+
+    Two families are supported:
+
+    * Map/Nav2 destination — ``map_id`` set, coordinates validated against a
+      finished mapping session.
+    * Rover route destination — ``robot_id`` + ``route_slot`` set; the rover
+      already stores the timed route, so coordinates are 0.0 placeholders.
     """
-    await validate_coordinates(db, x, y, map_id)
+    if route_slot is not None:
+        if not robot_id:
+            raise RobotNotFoundError("robot_id is required when route_slot is set")
+        robot = await db.get(Robot, robot_id)
+        if robot is None:
+            raise RobotNotFoundError(f"Robot '{robot_id}' not found")
+        existing = await db.execute(
+            select(Destination).where(
+                Destination.robot_id == robot_id,
+                Destination.route_slot == route_slot,
+            )
+        )
+        if existing.scalar_one_or_none() is not None:
+            raise RouteSlotConflictError(
+                f"Route slot {route_slot} already has a destination"
+            )
+        map_id = None
+    elif map_id:
+        await validate_coordinates(db, x, y, map_id)
 
     destination = Destination(
         name=name,
         map_id=map_id,
+        robot_id=robot_id,
+        route_slot=route_slot,
         x=x,
         y=y,
         theta=theta,
@@ -153,7 +192,13 @@ async def create_destination(
         type="destination.created",
         severity=EventSeverity.INFO,
         user_id=user_id,
-        payload={"destination_id": str(destination.id), "name": name, "map_id": map_id},
+        payload={
+            "destination_id": str(destination.id),
+            "name": name,
+            "map_id": map_id,
+            "robot_id": robot_id,
+            "route_slot": route_slot,
+        },
     )
     return destination
 
@@ -166,18 +211,17 @@ async def get_destination(db: AsyncSession, destination_id: str) -> Destination:
 async def list_destinations(
     db: AsyncSession,
     map_id: str | None = None,
-    robot_ids: list[str] | None = None,
+    robot_id: str | None = None,
 ) -> list[Destination]:
     """
-    Return all destinations, optionally filtered by map_id (Requirement 4.5).
+    Return all destinations, optionally filtered by map_id or robot_id
+    (Requirement 4.5).
     """
     stmt = select(Destination).order_by(Destination.created_at.asc())
     if map_id is not None:
         stmt = stmt.where(Destination.map_id == map_id)
-    if robot_ids is not None:
-        stmt = stmt.join(MappingSession, Destination.map_id == MappingSession.id).where(
-            MappingSession.robot_id.in_(robot_ids)
-        )
+    if robot_id is not None:
+        stmt = stmt.where(Destination.robot_id == robot_id)
     result = await db.execute(stmt)
     return list(result.scalars().all())
 
@@ -200,8 +244,9 @@ async def update_destination(
     new_x = x if x is not None else destination.x
     new_y = y if y is not None else destination.y
 
-    # Re-validate coordinates only if they are being changed
-    if x is not None or y is not None:
+    # Re-validate coordinates only if they are being changed on a map-backed
+    # destination. Rover route destinations have no map bounds.
+    if (x is not None or y is not None) and destination.map_id:
         await validate_coordinates(db, new_x, new_y, str(destination.map_id))
 
     if name is not None:

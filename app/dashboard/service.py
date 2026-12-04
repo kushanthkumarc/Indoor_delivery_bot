@@ -264,7 +264,17 @@ class RobotStatusService:
             if robot is None:
                 return {}
             snapshot = _robot_to_dict(robot)
-            snapshot["connection_state"] = self.connection_freshness(str(robot.id), robot.last_seen)
+            from app.robot.mapping import connection_state
+
+            # The ESP32 poller and gateway share this last-seen contract.
+            snapshot["connection_state"] = connection_state(
+                robot.last_seen, settings.HEARTBEAT_TIMEOUT_S
+            )
+            snapshot["platform"] = robot.platform or "ESP32"
+            snapshot["pose_x"] = robot.pose_x
+            snapshot["pose_y"] = robot.pose_y
+            snapshot["pose_theta"] = robot.pose_theta
+            snapshot["physical_execution_confirmed"] = False
             return snapshot
 
     # ------------------------------------------------------------------
@@ -288,7 +298,6 @@ class RobotStatusService:
                 logger.exception("Error in heartbeat timeout monitor")
 
     async def _check_all_robots(self) -> None:
-        redis: Redis = await get_redis()
         now = _utcnow()
 
         async with AsyncSessionLocal() as db:
@@ -296,37 +305,41 @@ class RobotStatusService:
                 select(Robot).where(Robot.status == RobotStatus.ONLINE)
             )
             online_robots = result.scalars().all()
+            if not online_robots:
+                return
+
+            # Redis is only a fast path. The demo laptop may run without it,
+            # so a missing cache must never stop the heartbeat monitor.
+            redis: Redis | None = None
+            try:
+                redis = await get_redis()
+            except Exception:
+                logger.debug("Redis unavailable; using the database heartbeat only")
 
             for robot in online_robots:
                 timed_out = False
                 last_seen = _as_utc(robot.last_seen) if robot.last_seen else None
 
-                # Check Redis key first (fast path)
-                key = f"{_HEARTBEAT_KEY_PREFIX}{robot.id}"
-                last_seen_str: str | None = await redis.get(key)
-
-                if last_seen_str is None:
-                    # Redis can be unavailable/expired before the DB timeout.
-                    # DB last_seen is authoritative for the timeout boundary.
-                    timed_out = bool(
-                        last_seen is None
-                        or (now - last_seen).total_seconds()
-                        > _HEARTBEAT_TIMEOUT_S
-                    )
-                else:
+                if redis is not None:
                     try:
-                        last_seen_dt = _as_utc(datetime.fromisoformat(last_seen_str))
-                        elapsed = (now - last_seen_dt).total_seconds()
-                        if elapsed > _HEARTBEAT_TIMEOUT_S:
+                        last_seen_str: str | None = await redis.get(
+                            f"{_HEARTBEAT_KEY_PREFIX}{robot.id}"
+                        )
+                    except Exception:
+                        redis = None
+                        last_seen_str = None
+                    if last_seen_str is not None:
+                        try:
+                            redis_seen = _as_utc(datetime.fromisoformat(last_seen_str))
+                            timed_out = (now - redis_seen).total_seconds() > _HEARTBEAT_TIMEOUT_S
+                        except ValueError:
                             timed_out = True
-                    except ValueError:
-                        timed_out = True
 
-                # Also check DB last_seen as a fallback
-                if not timed_out and last_seen:
-                    elapsed_db = (now - last_seen).total_seconds()
-                    if elapsed_db > _HEARTBEAT_TIMEOUT_S:
-                        timed_out = True
+                # MySQL is authoritative when Redis is unavailable or stale.
+                if last_seen is None:
+                    timed_out = True
+                elif (now - last_seen).total_seconds() > _HEARTBEAT_TIMEOUT_S:
+                    timed_out = True
 
                 if timed_out:
                     robot.status = RobotStatus.OFFLINE
@@ -348,7 +361,10 @@ class RobotStatusService:
                     )
                     await self._broadcast_freshness(str(robot.id), "OFFLINE", robot.last_seen)
                 elif robot.last_seen:
-                    freshness = self.connection_freshness(str(robot.id), robot.last_seen, now)
+                    if (robot.platform or "ESP32").upper() == "ESP32":
+                        freshness = "ONLINE"
+                    else:
+                        freshness = self.connection_freshness(str(robot.id), robot.last_seen, now)
                     await self._broadcast_freshness(str(robot.id), freshness, robot.last_seen)
 
     def start_monitor(self) -> None:

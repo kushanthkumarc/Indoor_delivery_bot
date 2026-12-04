@@ -35,8 +35,8 @@ from app.db.models import (
     User,
     UserRole,
 )
-from app.db.session import get_db
 from app.db.redis import get_redis
+from app.db.session import AsyncSessionLocal, get_db
 from app.dashboard.service import RobotStatusService, status_service
 from app.dashboard.ws_hub import DashboardWSHub, hub
 from app.gateway.protocol import MessageOrderGuard, PROTOCOL_VERSION, TelemetryPayload, parse_envelope
@@ -114,7 +114,13 @@ class RobotStatusResponse(BaseModel):
     battery_level: float | None
     last_seen: str | None
     firmware_version: str | None
-    connection_state: str = "OFFLINE"
+    connection_state: str = "UNKNOWN"
+    safety_state_reported_at: str | None = None
+    physical_execution_confirmed: bool | None = False
+    platform: str = "ESP32"
+    pose_x: float | None = None
+    pose_y: float | None = None
+    pose_theta: float | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -126,20 +132,29 @@ class RobotStatusResponse(BaseModel):
 async def get_robot_status(
     db: Annotated[AsyncSession, Depends(get_db)],
     _admin: User = _admin_dep,
+    robot_id: str | None = Query(default=None),
 ) -> RobotStatusResponse:
     """
     Return the full current robot state snapshot.
 
     Requirement 3.3 — returns online status, control mode, safety state,
     SLAM state, battery level, last_seen.
+
+    ``?robot_id=`` selects a rover when several are registered; without it
+    the first (or only) robot is returned for the single-rover deployment.
     """
-    result = await db.execute(select(Robot).limit(1))
-    robot = result.scalar_one_or_none()
+    if robot_id:
+        robot = await db.get(Robot, robot_id)
+    else:
+        result = await db.execute(select(Robot).order_by(Robot.created_at).limit(1))
+        robot = result.scalar_one_or_none()
     if robot is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail={"error": "NO_ROBOT_REGISTERED"},
         )
+
+    from app.robot.mapping import connection_state
 
     return RobotStatusResponse(
         id=str(robot.id),
@@ -151,7 +166,15 @@ async def get_robot_status(
         battery_level=robot.battery_level,
         last_seen=robot.last_seen.isoformat() if robot.last_seen else None,
         firmware_version=robot.firmware_version,
-        connection_state=status_service.connection_freshness(str(robot.id), robot.last_seen),
+        connection_state=connection_state(robot.last_seen, settings.HEARTBEAT_TIMEOUT_S),
+        safety_state_reported_at=(
+            robot.last_seen.isoformat() if robot.last_seen else None
+        ),
+        physical_execution_confirmed=False,
+        platform=robot.platform or "ESP32",
+        pose_x=robot.pose_x,
+        pose_y=robot.pose_y,
+        pose_theta=robot.pose_theta,
     )
 
 
@@ -160,22 +183,15 @@ async def get_robot_status(
 # ---------------------------------------------------------------------------
 
 
-async def _ws_auth(websocket: WebSocket, ticket: str | None = None) -> AuthenticatedSession | None:
-    """
-    Validate a short-lived, one-use Redis ticket (never a long-lived JWT).
-    Returns None and closes the socket on failure.
-
-    Starlette requires the socket to be accepted before websocket.close()
-    can send a proper close frame; otherwise it returns HTTP 403 on the
-    WebSocket handshake. So we accept() first, then validate, then close()
-    if the token is invalid.
-    """
+async def _ws_auth(
+    websocket: WebSocket,
+    ticket: str | None = None,
+) -> AuthenticatedSession | None:
+    """Validate a short-lived, one-use Redis ticket (never a long-lived JWT)."""
     await websocket.accept()
-
     if not ticket or len(ticket) > 128:
         await websocket.close(code=4001)
         return None
-    from app.db.session import AsyncSessionLocal
 
     try:
         redis = await get_redis()
@@ -211,21 +227,23 @@ async def _ws_auth(websocket: WebSocket, ticket: str | None = None) -> Authentic
         logger.warning("Dashboard WebSocket user lookup failed (%s)", type(exc).__name__)
         await websocket.close(code=1013)
         return None
-    if user is None or not user.is_active or user.role != UserRole.ADMIN:
+    if user is None or not user.is_active or user.role not in (
+        UserRole.ADMIN, UserRole.SUPER_ADMIN
+    ):
         await websocket.close(code=4003)
         return None
 
-    return AuthenticatedSession(user=user, session_id=session_id, expires_at=expires_at)
+    return AuthenticatedSession(
+        user=user, session_id=session_id, expires_at=expires_at
+    )
 
 
 @router.websocket("/ws/dashboard")
-async def dashboard_ws(websocket: WebSocket, ticket: str | None = Query(default=None)) -> None:
-    """
-    WebSocket endpoint for ADMIN dashboard clients.
-
-    On connect: sends current robot state snapshot (Req 3.7).
-    Keeps connection open and broadcasts all robot events.
-    """
+async def dashboard_ws(
+    websocket: WebSocket,
+    ticket: str | None = Query(default=None),
+) -> None:
+    """Dashboard WebSocket authenticated by a one-use ticket."""
     session = await _ws_auth(websocket, ticket)
     if session is None:
         return
@@ -233,8 +251,6 @@ async def dashboard_ws(websocket: WebSocket, ticket: str | None = Query(default=
     await hub.connect(websocket)
     try:
         while True:
-            # Periodically recheck the Redis session marker. This bounds logout
-            # termination delay without claiming instantaneous cross-instance closure.
             try:
                 await asyncio.wait_for(websocket.receive_text(), timeout=1.0)
             except asyncio.TimeoutError:

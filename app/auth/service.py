@@ -133,12 +133,18 @@ async def get_rate_limit_ttl(redis: Redis, ip: str) -> int:
 
 
 async def count_active_admins(db: AsyncSession) -> int:
-    """Return the count of active ADMIN-role users in the database."""
+    """Return the count of active administrative (ADMIN/SUPER_ADMIN) users."""
     result = await db.execute(
         select(func.count()).select_from(User).where(
-            User.role == UserRole.ADMIN, User.is_active.is_(True)
+            User.role.in_([UserRole.ADMIN, UserRole.SUPER_ADMIN]),
+            User.is_active.is_(True),
         )
     )
+    return int(result.scalar_one())
+
+
+async def count_users(db: AsyncSession) -> int:
+    result = await db.execute(select(func.count()).select_from(User))
     return int(result.scalar_one())
 
 

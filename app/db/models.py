@@ -34,6 +34,7 @@ from app.db.session import Base
 
 
 class UserRole(str, enum.Enum):
+    SUPER_ADMIN = "SUPER_ADMIN"
     ADMIN = "ADMIN"
     USER = "USER"
 
@@ -85,6 +86,7 @@ class DeliveryStatus(str, enum.Enum):
     DELIVERED = "DELIVERED"
     RETURN_HOME = "RETURN_HOME"
     HOME = "HOME"
+    CANCELLED = "CANCELLED"
     EMERGENCY_STOP = "EMERGENCY_STOP"
 
 
@@ -186,6 +188,20 @@ class Robot(Base):
         DateTime(timezone=True), nullable=True
     )
     firmware_version: Mapped[str | None] = mapped_column(String(50), nullable=True)
+
+    # ESP32 gateway columns. platform distinguishes the ROS2/Nav2 robot from
+    # the current SMART-MATE rover (plain HTTP, saved timed routes).
+    platform: Mapped[str] = mapped_column(String(32), nullable=False, default="ESP32")
+    base_url: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    api_user: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    api_password: Mapped[str | None] = mapped_column(String(255), nullable=True)
+
+    # Latest dead-reckoned pose (metres / radians) and raw telemetry blob.
+    pose_x: Mapped[float | None] = mapped_column(FLOAT, nullable=True)
+    pose_y: Mapped[float | None] = mapped_column(FLOAT, nullable=True)
+    pose_theta: Mapped[float | None] = mapped_column(FLOAT, nullable=True)
+    telemetry_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=_utcnow
     )
@@ -255,7 +271,15 @@ class MappingSession(Base):
 
 
 class Destination(Base):
-    """Requirement 9.4 — destinations table."""
+    """Requirement 9.4 — destinations table.
+
+    Two destination families share this table:
+
+    * ROS/Nav2 destinations: ``map_id`` set, ``x``/``y``/``theta`` meaningful.
+    * ESP32 route slots: ``robot_id`` + ``route_slot`` set, coordinates 0.0.
+      The rover stores the timed route locally; the backend only references
+      the slot index that is already saved on the robot.
+    """
 
     __tablename__ = "destinations"
 
@@ -263,14 +287,23 @@ class Destination(Base):
         CHAR(36), primary_key=True, default=lambda: str(uuid.uuid4())
     )
     name: Mapped[str] = mapped_column(String(100), nullable=False)
-    map_id: Mapped[uuid.UUID] = mapped_column(
+    robot_id: Mapped[uuid.UUID | None] = mapped_column(
+        CHAR(36),
+        ForeignKey("robots.id", ondelete="CASCADE"),
+        nullable=True,
+    )
+    map_id: Mapped[uuid.UUID | None] = mapped_column(
         CHAR(36),
         ForeignKey("mapping_sessions.id", ondelete="RESTRICT"),
-        nullable=False,
+        nullable=True,
     )
-    x: Mapped[float] = mapped_column(FLOAT, nullable=False)
-    y: Mapped[float] = mapped_column(FLOAT, nullable=False)
-    theta: Mapped[float] = mapped_column(FLOAT, nullable=False)
+    route_slot: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    route_steps: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    route_checkpoints: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    route_room: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    x: Mapped[float] = mapped_column(FLOAT, nullable=False, default=0.0)
+    y: Mapped[float] = mapped_column(FLOAT, nullable=False, default=0.0)
+    theta: Mapped[float] = mapped_column(FLOAT, nullable=False, default=0.0)
     is_home: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=_utcnow
@@ -283,14 +316,19 @@ class Destination(Base):
     )
 
     # Relationships
-    map_session: Mapped["MappingSession"] = relationship(
+    map_session: Mapped["MappingSession | None"] = relationship(
         "MappingSession", back_populates="destinations"
     )
+    robot: Mapped["Robot | None"] = relationship("Robot", foreign_keys=[robot_id])
     deliveries: Mapped[list["Delivery"]] = relationship(
         "Delivery", back_populates="destination", foreign_keys="Delivery.destination_id"
     )
 
-    __table_args__ = (Index("ix_destinations_map_id", "map_id"),)
+    __table_args__ = (
+        Index("ix_destinations_map_id", "map_id"),
+        Index("ix_destinations_robot_id", "robot_id"),
+        Index("ix_destinations_route_slot", "robot_id", "route_slot"),
+    )
 
 
 class Delivery(Base):
@@ -320,6 +358,16 @@ class Delivery(Base):
         ForeignKey("users.id", ondelete="RESTRICT"),
         nullable=False,
     )
+    recipient_id: Mapped[uuid.UUID | None] = mapped_column(
+        CHAR(36),
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    source_destination_id: Mapped[uuid.UUID | None] = mapped_column(
+        CHAR(36),
+        ForeignKey("destinations.id", ondelete="SET NULL"),
+        nullable=True,
+    )
     status: Mapped[DeliveryStatus] = mapped_column(
         SAEnum(DeliveryStatus, name="deliverystatus"),
         nullable=False,
@@ -329,8 +377,21 @@ class Delivery(Base):
         JSON, nullable=False, default=list
     )
     nav_goal_id: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    loading_confirmed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    physical_execution_confirmed: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False
+    )
+    cancellation_requested: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False
+    )
+    verification_method: Mapped[str | None] = mapped_column(String(50), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=_utcnow
+    )
+    started_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
     )
     delivered_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
@@ -344,15 +405,24 @@ class Delivery(Base):
     destination: Mapped["Destination"] = relationship(
         "Destination", back_populates="deliveries", foreign_keys=[destination_id]
     )
+    source_destination: Mapped["Destination | None"] = relationship(
+        "Destination",
+        foreign_keys=[source_destination_id],
+        primaryjoin="Delivery.source_destination_id == Destination.id",
+    )
     requester: Mapped["User"] = relationship(
         "User",
         back_populates="deliveries",
         foreign_keys=[requester_id],
     )
+    recipient: Mapped["User | None"] = relationship(
+        "User", foreign_keys=[recipient_id]
+    )
 
     __table_args__ = (
         Index("ix_deliveries_robot_id", "robot_id"),
         Index("ix_deliveries_requester_id", "requester_id"),
+        Index("ix_deliveries_recipient_id", "recipient_id"),
         Index("ix_deliveries_status", "status"),
     )
 
@@ -449,3 +519,75 @@ class UserRobotAccess(Base):
         Index("ix_ura_user_id", "user_id"),
         Index("ix_ura_robot_id", "robot_id"),
     )
+
+
+# ---------------------------------------------------------------------------
+# Groups — grant robot access to many users at once
+# ---------------------------------------------------------------------------
+
+
+class Group(Base):
+    """A named set of users (e.g. "Ward 3", "Lab technicians")."""
+
+    __tablename__ = "groups"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        CHAR(36), primary_key=True, default=lambda: str(uuid.uuid4())
+    )
+    name: Mapped[str] = mapped_column(String(100), unique=True, nullable=False)
+    description: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    created_by: Mapped[uuid.UUID | None] = mapped_column(
+        CHAR(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow
+    )
+
+    members: Mapped[list["GroupMembership"]] = relationship(
+        "GroupMembership", back_populates="group", cascade="all, delete-orphan"
+    )
+    robot_access: Mapped[list["GroupRobotAccess"]] = relationship(
+        "GroupRobotAccess", back_populates="group", cascade="all, delete-orphan"
+    )
+
+
+class GroupMembership(Base):
+    __tablename__ = "group_memberships"
+
+    group_id: Mapped[uuid.UUID] = mapped_column(
+        CHAR(36), ForeignKey("groups.id", ondelete="CASCADE"), primary_key=True
+    )
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        CHAR(36), ForeignKey("users.id", ondelete="CASCADE"), primary_key=True
+    )
+    added_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow
+    )
+
+    group: Mapped["Group"] = relationship("Group", back_populates="members")
+    user: Mapped["User"] = relationship("User", foreign_keys=[user_id])
+
+    __table_args__ = (Index("ix_group_memberships_user", "user_id"),)
+
+
+class GroupRobotAccess(Base):
+    __tablename__ = "group_robot_access"
+
+    group_id: Mapped[uuid.UUID] = mapped_column(
+        CHAR(36), ForeignKey("groups.id", ondelete="CASCADE"), primary_key=True
+    )
+    robot_id: Mapped[uuid.UUID] = mapped_column(
+        CHAR(36), ForeignKey("robots.id", ondelete="CASCADE"), primary_key=True
+    )
+    granted_by: Mapped[uuid.UUID] = mapped_column(
+        CHAR(36), ForeignKey("users.id", ondelete="RESTRICT"), nullable=False
+    )
+    granted_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow
+    )
+
+    group: Mapped["Group"] = relationship("Group", back_populates="robot_access")
+    robot: Mapped["Robot"] = relationship("Robot", foreign_keys=[robot_id])
+    granted_by_user: Mapped["User"] = relationship("User", foreign_keys=[granted_by])
+
+    __table_args__ = (Index("ix_group_robot_access_robot", "robot_id"),)

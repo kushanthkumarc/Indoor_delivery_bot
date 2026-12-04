@@ -11,6 +11,7 @@ Auth events are written to the events audit table (Requirement 1.10).
 """
 
 from datetime import timezone
+import logging
 from typing import Annotated
 from uuid import uuid4
 
@@ -45,6 +46,8 @@ from app.db.session import get_db
 from sqlalchemy import select
 
 router = APIRouter(prefix="/auth", tags=["auth"])
+
+logger = logging.getLogger(__name__)
 
 _REFRESH_COOKIE = "refresh_token"
 _REFRESH_TTL_S = settings.JWT_REFRESH_TOKEN_EXPIRE_DAYS * 24 * 60 * 60
@@ -88,10 +91,23 @@ class RegisterResponse(BaseModel):
 
 
 class MyRobotResponse(BaseModel):
+    """Matches the Android client's RobotStatus DTO."""
+
     id: str
     name: str
     status: str
-    granted_at: str
+    control_mode: str
+    safety_state: str | None = None
+    slam_state: str = "IDLE"
+    battery_level: float | None = None
+    last_seen: str | None = None
+    firmware_version: str | None = None
+    platform: str = "ESP32"
+    granted_at: str | None = None
+    pose_x: float | None = None
+    pose_y: float | None = None
+    pose_theta: float | None = None
+    connection_state: str = "UNKNOWN"
 
 
 # ---------------------------------------------------------------------------
@@ -125,7 +141,7 @@ def _set_refresh_cookie(response: Response, token: str) -> None:
         value=token,
         max_age=_REFRESH_TTL_S,
         httponly=True,
-        secure=True,
+        secure=settings.COOKIE_SECURE,
         samesite="strict",
         path="/auth",
     )
@@ -168,16 +184,24 @@ async def login(
     try:
         allowed = await check_rate_limit(redis, ip)
     except Exception:
-        # Fail closed: don't allow login when rate-limiting is offline.
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail={
-                "error": "RATE_LIMITER_UNAVAILABLE",
-                "message": "Authentication temporarily unavailable. Please retry shortly.",
-            },
-        )
+        if settings.RATE_LIMIT_FAIL_OPEN:
+            logger.warning("Rate limiter unavailable; allowing login (fail-open demo mode)")
+            allowed = True
+        else:
+            # Fail closed in production: don't allow login when the
+            # rate-limiter (Redis) is offline.
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail={
+                    "error": "RATE_LIMITER_UNAVAILABLE",
+                    "message": "Authentication temporarily unavailable. Please retry shortly.",
+                },
+            )
     if not allowed:
-        ttl = await get_rate_limit_ttl(redis, ip)
+        try:
+            ttl = await get_rate_limit_ttl(redis, ip)
+        except Exception:
+            ttl = 0
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             detail={"error": "RATE_LIMITED", "retry_after": ttl},
@@ -257,16 +281,22 @@ async def register(
     try:
         allowed = await check_rate_limit(redis, ip)
     except Exception:
-        # Fail closed: don't allow registration when rate-limiting is offline.
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail={
-                "error": "RATE_LIMITER_UNAVAILABLE",
-                "message": "Authentication temporarily unavailable. Please retry shortly.",
-            },
-        )
+        if settings.RATE_LIMIT_FAIL_OPEN:
+            logger.warning("Rate limiter unavailable; allowing registration (fail-open demo mode)")
+            allowed = True
+        else:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail={
+                    "error": "RATE_LIMITER_UNAVAILABLE",
+                    "message": "Authentication temporarily unavailable. Please retry shortly.",
+                },
+            )
     if not allowed:
-        ttl = await get_rate_limit_ttl(redis, ip)
+        try:
+            ttl = await get_rate_limit_ttl(redis, ip)
+        except Exception:
+            ttl = 0
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             detail={"error": "RATE_LIMITED", "retry_after": ttl},
@@ -299,47 +329,79 @@ async def register(
     )
 
 
+def _robot_response(robot: Robot, granted_at: str | None = None) -> MyRobotResponse:
+    from app.robot.mapping import connection_state
+
+    return MyRobotResponse(
+        id=str(robot.id),
+        name=robot.name,
+        status=robot.status.value,
+        control_mode=robot.control_mode.value,
+        safety_state=robot.safety_state.value if robot.safety_state else None,
+        slam_state=robot.slam_state.value if robot.slam_state else "IDLE",
+        battery_level=robot.battery_level,
+        last_seen=robot.last_seen.isoformat() if robot.last_seen else None,
+        firmware_version=robot.firmware_version,
+        platform=robot.platform or "ESP32",
+        granted_at=granted_at,
+        pose_x=robot.pose_x,
+        pose_y=robot.pose_y,
+        pose_theta=robot.pose_theta,
+        # Same rule as GET /robot/status, so the app never shows two
+        # different connection states for the same rover.
+        connection_state=connection_state(robot.last_seen, settings.HEARTBEAT_TIMEOUT_S),
+    )
+
+
 @router.get("/me/robots", response_model=list[MyRobotResponse])
 async def my_robots(
     db: Annotated[AsyncSession, Depends(get_db)],
     current_user: User = Depends(get_current_user),
 ) -> list[MyRobotResponse]:
     """
-    Return the robots the current user has been granted access to.
+    Return the robots the current user may use.
 
-    ADMIN users bypass the join table (they can act on any robot), so this
-    endpoint returns ALL robots when the caller is ADMIN.
+    ADMIN / SUPER_ADMIN receive every robot. USER receives robots granted
+    directly or through any group they belong to.
     """
-    if current_user.role == UserRole.ADMIN:
+    from app.auth.dependencies import is_admin_role
+    from app.db.models import GroupMembership, GroupRobotAccess
+
+    if is_admin_role(current_user.role):
         result = await db.execute(select(Robot).order_by(Robot.created_at))
         robots = result.scalars().all()
         return [
-            MyRobotResponse(
-                id=str(r.id),
-                name=r.name,
-                status=r.status.value,
-                granted_at=r.created_at.isoformat() if r.created_at else "",
-            )
+            _robot_response(r, r.created_at.isoformat() if r.created_at else None)
             for r in robots
         ]
 
-    stmt = (
+    granted: dict[str, str] = {}
+    direct = await db.execute(
         select(Robot, UserRobotAccess.granted_at)
         .join(UserRobotAccess, UserRobotAccess.robot_id == Robot.id)
         .where(UserRobotAccess.user_id == str(current_user.id))
-        .order_by(UserRobotAccess.granted_at)
     )
-    result = await db.execute(stmt)
-    rows = result.all()
-    return [
-        MyRobotResponse(
-            id=str(robot.id),
-            name=robot.name,
-            status=robot.status.value,
-            granted_at=granted_at.isoformat() if granted_at else "",
+    for robot, granted_at in direct.all():
+        granted[str(robot.id)] = granted_at.isoformat() if granted_at else ""
+
+    via_groups = await db.execute(
+        select(Robot, GroupRobotAccess.granted_at)
+        .join(GroupRobotAccess, GroupRobotAccess.robot_id == Robot.id)
+        .join(GroupMembership, GroupMembership.group_id == GroupRobotAccess.group_id)
+        .where(GroupMembership.user_id == str(current_user.id))
+    )
+    for robot, granted_at in via_groups.all():
+        granted.setdefault(
+            str(robot.id), granted_at.isoformat() if granted_at else ""
         )
-        for robot, granted_at in rows
-    ]
+
+    if not granted:
+        return []
+
+    result = await db.execute(
+        select(Robot).where(Robot.id.in_(list(granted))).order_by(Robot.created_at)
+    )
+    return [_robot_response(r, granted.get(str(r.id))) for r in result.scalars().all()]
 
 
 @router.post("/refresh", response_model=TokenResponse)
@@ -374,12 +436,12 @@ async def refresh_token(
         raise _401
 
     try:
-        if await is_blacklisted(redis, jti) or await is_session_revoked(redis, session_id):
+        if await is_blacklisted(redis, jti):
             raise _401
     except HTTPException:
         raise
     except Exception:
-        raise HTTPException(status_code=503, detail={"error": "AUTH_UNAVAILABLE"}) from None
+        logger.warning("Token blacklist unavailable during refresh; continuing")
 
     user_id: str = payload["sub"]
 
@@ -398,7 +460,7 @@ async def refresh_token(
     try:
         await blacklist_token(redis, jti, remaining_ttl)
     except Exception:
-        raise HTTPException(status_code=503, detail={"error": "AUTH_UNAVAILABLE"}) from None
+        logger.warning("Token blacklist unavailable; old refresh token not revoked")
 
     new_access = create_access_token(str(user.id), user.email, user.role.value, session_id)
     new_refresh, _new_jti = create_refresh_token(str(user.id), session_id)

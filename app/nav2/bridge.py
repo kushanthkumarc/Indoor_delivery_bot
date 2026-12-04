@@ -43,11 +43,17 @@ class GoalStatus(str, Enum):
 
 @dataclass
 class Pose:
-    """2-D pose in the map frame (x, y metres, theta radians)."""
+    """2-D pose in the map frame (x, y metres, theta radians).
+
+    ``route_slot`` and ``home`` are ignored by Nav2 transports; the ESP32
+    bridge uses them because the rover navigates saved routes, not coordinates.
+    """
 
     x: float
     y: float
     theta: float
+    route_slot: int | None = None
+    home: bool = False
 
     def to_rosbridge_pose(self) -> dict[str, Any]:
         """

@@ -88,11 +88,21 @@ class SafetyManager:
     def __init__(self) -> None:
         self._cache = SafetyStateCache()
         self._stop_command_sender: StopCommandSender | None = None
+        self._reset_command_sender: StopCommandSender | None = None
         self._hub: "DashboardWSHub | None" = None
 
     def set_stop_command_sender(self, sender: StopCommandSender) -> None:
         """Register callback to send STOP command to robot."""
         self._stop_command_sender = sender
+
+    def set_reset_command_sender(self, sender: StopCommandSender) -> None:
+        """Register callback that clears the emergency stop on the robot.
+
+        The rover firmware keeps its own E-STOP latched, so the backend has to
+        tell it to reset as well; otherwise the rover would stay stopped even
+        though the operator cleared the stop in the app.
+        """
+        self._reset_command_sender = sender
 
     def set_hub(self, hub: "DashboardWSHub") -> None:
         """Set the dashboard WebSocket hub for broadcasting safety events."""
@@ -305,6 +315,14 @@ class SafetyManager:
             # Update cache
             self._cache.current_mode = ControlMode.STOPPED
             self._cache.current_safety_state = SafetyState.SAFE
+
+            # Clear the rover's own latched E-STOP (best effort).
+            if self._reset_command_sender:
+                try:
+                    await self._reset_command_sender()
+                    logger.info("RESET command sent to robot")
+                except Exception:
+                    logger.exception("Failed to send RESET command")
 
             # Log the reset
             await log_event(

@@ -3,310 +3,556 @@ Delivery Router — Module 4.2 API endpoints.
 
 REST API for managing deliveries.
 Requirements: 5.1, 5.10, 5.11, 5.12
+
+The response shape matches the Android operator app's ``Delivery`` DTO so the
+app never has to guess at missing fields.
 """
+
+from __future__ import annotations
 
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import select
-from sqlalchemy.orm import aliased
+from sqlalchemy.orm import selectinload
 
-from app.auth.dependencies import get_current_user, require_admin
+from app.auth.dependencies import get_current_user, is_admin_role, require_admin
+from app.core.config import settings
 from app.db.models import (
     ControlMode,
     Delivery,
     DeliveryStatus,
     Destination,
-    MappingSession,
-    MappingSessionStatus,
+    EventSeverity,
+    GroupMembership,
+    GroupRobotAccess,
     Robot,
     RobotStatus,
     SafetyState,
     User,
-    UserRole,
     UserRobotAccess,
 )
-from app.db.session import AsyncSessionLocal
+from app.db.session import AsyncSessionLocal, get_db
 from app.delivery.state_machine import DeliveryStateMachine, InvalidTransitionError
-
+from app.events.service import log_event
+from app.nav2.runtime import get_nav2_bridge
+from app.robot.bridge import Esp32RouteBridge
+from app.robot.client import Esp32Client, RobotUnavailable
 
 router = APIRouter(prefix="/deliveries", tags=["Deliveries"])
-# No navigation transport is configured in this backend. Keep the state machine
-# available for explicit adapter injection, but never simulate physical progress.
-delivery_state_machine: DeliveryStateMachine | None = None
+
+# Statuses that mean the robot is still occupied.
+_ACTIVE_STATUSES = (
+    DeliveryStatus.GO_TO_SOURCE,
+    DeliveryStatus.AT_SOURCE,
+    DeliveryStatus.GO_TO_DESTINATION,
+    DeliveryStatus.ARRIVED,
+    DeliveryStatus.DELIVERED,
+    DeliveryStatus.RETURN_HOME,
+)
+
+_IDEMPOTENT_PICKUP_STATES = {
+    DeliveryStatus.DELIVERED,
+    DeliveryStatus.RETURN_HOME,
+    DeliveryStatus.HOME,
+    DeliveryStatus.IDLE,
+}
 
 
-def _require_navigation() -> DeliveryStateMachine:
-    if delivery_state_machine is None:
+# ---------------------------------------------------------------------------
+# Schemas
+# ---------------------------------------------------------------------------
+
+
+class CreateDeliveryRequest(BaseModel):
+    destination_id: str
+    robot_id: str
+    source_id: str | None = None
+    recipient_id: str | None = None
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+
+def _is_esp32(robot: Robot) -> bool:
+    return (robot.platform or "ESP32").upper() == "ESP32"
+
+
+def _bridge_for(robot: Robot) -> Any:
+    if _is_esp32(robot):
+        return Esp32RouteBridge(
+            client_factory=lambda: Esp32Client(
+                base_url=robot.base_url or settings.ROBOT_BASE_URL,
+                api_user=robot.api_user,
+                api_password=robot.api_password,
+            ),
+            robot_id=str(robot.id),
+        )
+    bridge = get_nav2_bridge()
+    if bridge is None:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail={"error": "NAVIGATION_UNAVAILABLE", "message": "No navigation transport is configured"},
+            detail={
+                "error": "NAV2_BRIDGE_UNAVAILABLE",
+                "message": "No rosbridge connection is configured for this robot",
+            },
         )
-    return delivery_state_machine
+    return bridge
 
 
-def _actor_id(user: User) -> str:
-    return str(user.id)
-
-
-def _delivery_response(delivery: Delivery, destination_name: str | None = None, source_name: str | None = None) -> dict:
-    """Keep list/detail fields consistent with the Android delivery contract."""
-    return {"id": str(delivery.id), "status": delivery.status.value,
-            "history": delivery.state_history_json,
-            "robot_id": str(delivery.robot_id),
-            "destination_id": str(delivery.destination_id),
-            "destination_name": destination_name,
-            "source_id": str(delivery.source_id) if delivery.source_id else None,
-            "source_name": source_name,
-            "created_at": delivery.created_at.isoformat() if delivery.created_at else None,
-            "completed_at": delivery.completed_at.isoformat() if delivery.completed_at else None,
-            "physical_execution_confirmed": False}
-
-
-async def _load_delivery(delivery_id: str) -> tuple[Delivery, Robot, Destination]:
-    async with AsyncSessionLocal() as db:
-        result = await db.execute(select(Delivery).where(Delivery.id == delivery_id))
-        delivery = result.scalar_one_or_none()
-        if delivery is None:
-            raise HTTPException(status_code=404, detail={"error": "DELIVERY_NOT_FOUND"})
-        robot_result = await db.execute(select(Robot).where(Robot.id == delivery.robot_id))
-        robot = robot_result.scalar_one_or_none()
-        destination_result = await db.execute(select(Destination).where(Destination.id == delivery.destination_id))
-        destination = destination_result.scalar_one_or_none()
-        if robot is None or destination is None:
-            raise HTTPException(status_code=409, detail={"error": "DELIVERY_CONFIGURATION_INVALID"})
-        return delivery, robot, destination
-
-
-async def _validate_destination_map(map_id: str, robot_id: str) -> None:
-    async with AsyncSessionLocal() as db:
-        result = await db.execute(select(MappingSession).where(
-            MappingSession.id == map_id, MappingSession.robot_id == robot_id
-        ))
-        map_session = result.scalar_one_or_none()
-        if map_session is None or map_session.status != MappingSessionStatus.FINISHED:
-            raise HTTPException(status_code=409, detail={"error": "DESTINATION_MAP_NOT_READY"})
+def _client_for(robot: Robot) -> Esp32Client:
+    return Esp32Client(
+        base_url=robot.base_url or settings.ROBOT_BASE_URL,
+        api_user=robot.api_user,
+        api_password=robot.api_password,
+    )
 
 
 def _validate_robot_for_dispatch(robot: Robot) -> None:
     if robot.status != RobotStatus.ONLINE:
         raise HTTPException(status_code=409, detail={"error": "ROBOT_OFFLINE"})
-    if robot.control_mode != ControlMode.AUTONOMOUS:
+    if robot.safety_state != SafetyState.SAFE:
+        raise HTTPException(
+            status_code=409, detail={"error": "ROBOT_SAFETY_STATE_BLOCKS_DISPATCH"}
+        )
+    if not _is_esp32(robot) and robot.control_mode != ControlMode.AUTONOMOUS:
         raise HTTPException(status_code=409, detail={"error": "ROBOT_NOT_AUTONOMOUS"})
-    if robot.safety_state in {SafetyState.EMERGENCY_STOP, SafetyState.SLOW, SafetyState.REPLAN}:
-        raise HTTPException(status_code=409, detail={"error": "ROBOT_SAFETY_STATE_BLOCKS_DISPATCH"})
 
 
-class CreateDeliveryRequest(BaseModel):
-    source_id: str
-    destination_id: str
-    robot_id: str
+async def _user_can_use_robot(db: Any, user: User, robot_id: str) -> bool:
+    if is_admin_role(user.role):
+        return True
+
+    direct = await db.execute(
+        select(UserRobotAccess).where(
+            UserRobotAccess.user_id == str(user.id),
+            UserRobotAccess.robot_id == robot_id,
+        )
+    )
+    if direct.scalar_one_or_none() is not None:
+        return True
+
+    via_group = await db.execute(
+        select(GroupRobotAccess)
+        .join(GroupMembership, GroupMembership.group_id == GroupRobotAccess.group_id)
+        .where(
+            GroupMembership.user_id == str(user.id),
+            GroupRobotAccess.robot_id == robot_id,
+        )
+        .limit(1)
+    )
+    return via_group.scalar_one_or_none() is not None
+
+
+def _serialize(delivery: Delivery) -> dict[str, Any]:
+    destination = delivery.destination
+    source = delivery.source_destination
+    return {
+        "id": str(delivery.id),
+        "status": delivery.status.value,
+        "history": delivery.state_history_json or [],
+        "robot_id": str(delivery.robot_id),
+        "source_id": str(delivery.source_destination_id)
+        if delivery.source_destination_id
+        else None,
+        "source_name": source.name if source else None,
+        "destination_id": str(delivery.destination_id),
+        "destination_name": destination.name if destination else None,
+        "created_at": delivery.created_at.isoformat() if delivery.created_at else None,
+        "started_at": delivery.started_at.isoformat() if delivery.started_at else None,
+        "completed_at": delivery.completed_at.isoformat()
+        if delivery.completed_at
+        else None,
+        "delivered_at": delivery.delivered_at.isoformat()
+        if delivery.delivered_at
+        else None,
+        "priority": None,
+        "physical_execution_confirmed": False,
+        "cancellation_requested": bool(delivery.cancellation_requested),
+        "verification_method": delivery.verification_method,
+        "loading_confirmed_at": delivery.loading_confirmed_at.isoformat()
+        if delivery.loading_confirmed_at
+        else None,
+    }
+
+
+async def _load(db: Any, delivery_id: str) -> Delivery:
+    result = await db.execute(
+        select(Delivery)
+        .options(
+            selectinload(Delivery.destination),
+            selectinload(Delivery.source_destination),
+        )
+        .where(Delivery.id == delivery_id)
+        .execution_options(populate_existing=True)
+    )
+    delivery = result.scalar_one_or_none()
+    if delivery is None:
+        raise HTTPException(status_code=404, detail={"error": "DELIVERY_NOT_FOUND"})
+    return delivery
+
+
+async def _reload(db: Any, delivery_id: str) -> Delivery:
+    """Re-read a delivery after another session committed a transition.
+
+    The state machine writes in its own session. MySQL serves the request
+    session from a REPEATABLE READ snapshot, so the new status is only
+    visible in a fresh transaction.
+    """
+    await db.commit()
+    return await _load(db, delivery_id)
+
+
+async def _assert_visible(db: Any, user: User, delivery: Delivery) -> None:
+    if is_admin_role(user.role):
+        return
+    if str(delivery.requester_id) == str(user.id):
+        return
+    if delivery.recipient_id and str(delivery.recipient_id) == str(user.id):
+        return
+    raise HTTPException(status_code=403, detail={"error": "FORBIDDEN"})
+
+
+async def _run_dispatch(delivery: Delivery, robot: Robot) -> None:
+    state_machine = DeliveryStateMachine(_bridge_for(robot))
+    await state_machine.dispatch(
+        str(delivery.id), two_phase=_is_esp32(robot)
+    )
+
+
+# ---------------------------------------------------------------------------
+# Create / read
+# ---------------------------------------------------------------------------
 
 
 @router.post(
     "",
     status_code=status.HTTP_201_CREATED,
-    responses={409: {"description": "Robot not available or NOT in AUTONOMOUS mode"}},
+    responses={409: {"description": "Robot not available or busy"}},
 )
 async def create_delivery(
     request: CreateDeliveryRequest,
+    db: Annotated[Any, Depends(get_db)],
     current_user: Annotated[User, Depends(get_current_user)],
 ) -> Any:
     """
     Book a delivery (USER or ADMIN).
     Requirement 5.1, 5.12
     """
-    async with AsyncSessionLocal() as db:
-        # Check robot status
-        res = await db.execute(select(Robot).where(Robot.id == request.robot_id))
-        robot = res.scalar_one_or_none()
-        if not robot:
-             raise HTTPException(status_code=404, detail="Robot not found")
+    robot = await db.get(Robot, request.robot_id)
+    if robot is None:
+        raise HTTPException(status_code=404, detail={"error": "ROBOT_NOT_FOUND"})
 
-        # Per-user robot access check (ADMIN bypasses)
-        if current_user.role != UserRole.ADMIN:
-            access_res = await db.execute(
-                select(UserRobotAccess).where(
-                    UserRobotAccess.user_id == str(current_user.id),
-                    UserRobotAccess.robot_id == request.robot_id,
-                )
-            )
-            if access_res.scalar_one_or_none() is None:
-                raise HTTPException(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    detail={"error": "ROBOT_ACCESS_DENIED"},
-                )
-
-        # Booking is separate from dispatch: offline robots may receive queued
-        # requests. Physical readiness is enforced again at dispatch time.
-        if request.source_id == request.destination_id:
-            raise HTTPException(status_code=422, detail={"error": "SOURCE_EQUALS_DESTINATION"})
-        source = await db.get(Destination, request.source_id)
-        destination = await db.get(Destination, request.destination_id)
-        if source is None or destination is None:
-            raise HTTPException(status_code=404, detail={"error": "LOCATION_NOT_FOUND"})
-        if source.map_id != destination.map_id:
-            raise HTTPException(status_code=409, detail={"error": "LOCATIONS_DIFFERENT_MAPS"})
-        await _validate_destination_map(str(source.map_id), request.robot_id)
-            
-        delivery = Delivery(
-            robot_id=request.robot_id,
-            source_id=request.source_id,
-            destination_id=request.destination_id,
-            requester_id=str(current_user.id),
-            status=DeliveryStatus.IDLE,
-            state_history_json=[]
+    if not await _user_can_use_robot(db, current_user, request.robot_id):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"error": "ROBOT_ACCESS_DENIED"},
         )
-        db.add(delivery)
-        await db.commit()
-        await db.refresh(delivery)
-        
-        return _delivery_response(delivery, destination.name, source.name)
+
+    dest = await db.get(Destination, request.destination_id)
+    if dest is None:
+        raise HTTPException(status_code=404, detail={"error": "DESTINATION_NOT_FOUND"})
+    if dest.robot_id is not None and str(dest.robot_id) != str(robot.id):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={"error": "DESTINATION_NOT_ON_THIS_ROBOT"},
+        )
+
+    if request.source_id:
+        if request.source_id == request.destination_id:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail={"error": "SOURCE_EQUALS_DESTINATION"},
+            )
+        source = await db.get(Destination, request.source_id)
+        if source is None:
+            raise HTTPException(
+                status_code=404, detail={"error": "SOURCE_NOT_FOUND"}
+            )
+
+    if request.recipient_id and await db.get(User, request.recipient_id) is None:
+        raise HTTPException(status_code=404, detail={"error": "RECIPIENT_NOT_FOUND"})
+
+    # ESP32 rover: it can be booked while idle. ROS/Nav2 robots still require
+    # AUTONOMOUS mode because the bridge drives them directly.
+    if not _is_esp32(robot) and robot.control_mode != ControlMode.AUTONOMOUS:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"error": "ROBOT_NOT_AUTONOMOUS"},
+        )
+
+    if robot.status != RobotStatus.ONLINE:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"error": "ROBOT_OFFLINE"},
+        )
+
+    active = await db.execute(
+        select(Delivery).where(
+            Delivery.robot_id == request.robot_id,
+            Delivery.status.in_(_ACTIVE_STATUSES),
+        )
+    )
+    if active.scalar_one_or_none() is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"error": "ROBOT_BUSY"},
+        )
+
+    delivery = Delivery(
+        robot_id=request.robot_id,
+        destination_id=request.destination_id,
+        source_destination_id=request.source_id,
+        requester_id=str(current_user.id),
+        recipient_id=request.recipient_id,
+        status=DeliveryStatus.IDLE,
+        state_history_json=[],
+    )
+    db.add(delivery)
+    await db.flush()
+    await db.refresh(
+        delivery, ["destination", "source_destination"]
+    )
+    await log_event(
+        db,
+        type="delivery.created",
+        severity=EventSeverity.INFO,
+        robot_id=str(robot.id),
+        user_id=str(current_user.id),
+        payload={
+            "delivery_id": str(delivery.id),
+            "destination_id": request.destination_id,
+            "source_id": request.source_id,
+        },
+    )
+    return _serialize(delivery)
 
 
 @router.get("")
 async def get_all_deliveries(
+    db: Annotated[Any, Depends(get_db)],
     current_admin: Annotated[User, Depends(require_admin())],
 ) -> Any:
-    """
-    Get all deliveries. ADMIN only.
-    Requirement 5.10
-    """
-    async with AsyncSessionLocal() as db:
-        source = aliased(Destination)
-        res = await db.execute(select(Delivery, Destination.name, source.name)
-            .join(Destination, Delivery.destination_id == Destination.id)
-            .outerjoin(source, Delivery.source_id == source.id).order_by(Delivery.created_at.desc()))
-        return [_delivery_response(d, name, pickup) for d, name, pickup in res.all()]
+    """Get all deliveries. ADMIN only. Requirement 5.10"""
+    result = await db.execute(
+        select(Delivery)
+        .options(
+            selectinload(Delivery.destination),
+            selectinload(Delivery.source_destination),
+        )
+        .order_by(Delivery.created_at.desc())
+    )
+    return [_serialize(d) for d in result.scalars().all()]
 
 
 @router.get("/mine")
 async def get_my_deliveries(
+    db: Annotated[Any, Depends(get_db)],
     current_user: Annotated[User, Depends(get_current_user)],
 ) -> Any:
-    """
-    Get my deliveries. (USER or ADMIN).
-    Requirement 5.11
-    """
-    async with AsyncSessionLocal() as db:
-        source = aliased(Destination)
-        res = await db.execute(select(Delivery, Destination.name, source.name)
-            .join(Destination, Delivery.destination_id == Destination.id)
-            .outerjoin(source, Delivery.source_id == source.id).where(
-            Delivery.requester_id == str(current_user.id)).order_by(Delivery.created_at.desc()))
-        return [_delivery_response(d, name, pickup) for d, name, pickup in res.all()]
+    """Get my deliveries. (USER or ADMIN). Requirement 5.11"""
+    result = await db.execute(
+        select(Delivery)
+        .options(
+            selectinload(Delivery.destination),
+            selectinload(Delivery.source_destination),
+        )
+        .where(Delivery.requester_id == str(current_user.id))
+        .order_by(Delivery.created_at.desc())
+    )
+    return [_serialize(d) for d in result.scalars().all()]
 
 
 @router.get("/{delivery_id}")
 async def get_delivery(
     delivery_id: str,
+    db: Annotated[Any, Depends(get_db)],
     current_user: Annotated[User, Depends(get_current_user)],
 ) -> Any:
     """Get single delivery."""
-    async with AsyncSessionLocal() as db:
-        res = await db.execute(select(Delivery).where(Delivery.id == delivery_id))
-        delivery = res.scalar_one_or_none()
-        if not delivery:
-            raise HTTPException(status_code=404, detail="Delivery not found")
-            
-        # Users can only see their own, admins can see all
-        if current_user.role != UserRole.ADMIN and str(delivery.requester_id) != str(current_user.id):
-             raise HTTPException(status_code=403, detail="Forbidden")
-             
-        destination = await db.get(Destination, delivery.destination_id)
-        source = await db.get(Destination, delivery.source_id) if delivery.source_id else None
-        return _delivery_response(delivery, destination.name if destination else None, source.name if source else None)
+    delivery = await _load(db, delivery_id)
+    await _assert_visible(db, current_user, delivery)
+    return _serialize(delivery)
+
+
+# ---------------------------------------------------------------------------
+# Lifecycle actions
+# ---------------------------------------------------------------------------
 
 
 @router.post("/{delivery_id}/dispatch")
 async def dispatch_delivery(
     delivery_id: str,
+    db: Annotated[Any, Depends(get_db)],
     current_admin: Annotated[User, Depends(require_admin())],
 ) -> Any:
     """
-    Dispatch delivery to robot (ADMIN only).
+    Dispatch delivery to the robot (ADMIN only).
+
+    ESP32: IDLE -> GO_TO_SOURCE. The operator confirms loading, then the rover
+    drives its saved route slot. The rover keeps its own OTP verification.
     """
-    delivery, robot, destination = await _load_delivery(delivery_id)
-    state_machine = _require_navigation()
-    _validate_robot_for_dispatch(robot)
-    await _validate_destination_map(str(destination.map_id), str(robot.id))
-    if delivery.status not in {DeliveryStatus.IDLE, DeliveryStatus.GO_TO_SOURCE, DeliveryStatus.GO_TO_DESTINATION}:
-        raise HTTPException(status_code=409, detail={"error": "INVALID_DELIVERY_STATE"})
+    delivery = await _load(db, delivery_id)
+    robot = await db.get(Robot, delivery.robot_id)
+    if robot is None:
+        raise HTTPException(status_code=404, detail={"error": "ROBOT_NOT_FOUND"})
+
     try:
-        updated = await state_machine.dispatch(delivery_id, _actor_id(current_admin))
+        await _run_dispatch(delivery, robot)
+    except RobotUnavailable as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={"error": "ROBOT_UNREACHABLE", "message": str(exc)},
+        ) from exc
     except InvalidTransitionError as exc:
-        raise HTTPException(status_code=409, detail={"error": "INVALID_DELIVERY_STATE", "message": str(exc)})
-    except ValueError as exc:
-        raise HTTPException(status_code=404, detail={"error": "DELIVERY_CONFIGURATION_INVALID", "message": str(exc)})
-    return {"id": str(updated.id), "status": updated.status.value,
-            "physical_execution_confirmed": False}
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={"error": "INVALID_TRANSITION", "message": str(exc)},
+        ) from exc
+
+    await log_event(
+        db,
+        type="delivery.dispatched",
+        severity=EventSeverity.INFO,
+        robot_id=str(robot.id),
+        user_id=str(current_admin.id),
+        payload={"delivery_id": delivery_id},
+    )
+    return _serialize(await _reload(db, delivery_id))
 
 
 @router.post("/{delivery_id}/confirm-loading")
-async def confirm_loading(delivery_id: str, current_user: Annotated[User, Depends(get_current_user)]) -> Any:
-    """The requester/admin confirms the package is loaded at the mapped source."""
-    delivery, robot, destination = await _load_delivery(delivery_id)
-    if current_user.role != UserRole.ADMIN and str(delivery.requester_id) != _actor_id(current_user):
-        raise HTTPException(status_code=403, detail={"error": "DELIVERY_ACCESS_DENIED"})
-    machine = _require_navigation()
-    _validate_robot_for_dispatch(robot)
-    await _validate_destination_map(str(destination.map_id), str(robot.id))
+async def confirm_loading(
+    delivery_id: str,
+    db: Annotated[Any, Depends(get_db)],
+    current_admin: Annotated[User, Depends(require_admin())],
+) -> Any:
+    """
+    Package loaded: start the saved route (ESP32) or the Nav2 goal.
+
+    This is the app-side confirmation required by the Android client. The
+    rover's OTP/QR step still decides when the parcel is actually released.
+    """
+    delivery = await _load(db, delivery_id)
+    robot = await db.get(Robot, delivery.robot_id)
+    if robot is None:
+        raise HTTPException(status_code=404, detail={"error": "ROBOT_NOT_FOUND"})
+
+    state_machine = DeliveryStateMachine(_bridge_for(robot))
     try:
-        updated = await machine.dispatch(delivery_id, _actor_id(current_user), loading_confirmed=True)
+        await state_machine.start_transit(delivery_id, actor_id=str(current_admin.id))
+    except RobotUnavailable as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={"error": "ROBOT_UNREACHABLE", "message": str(exc)},
+        ) from exc
     except InvalidTransitionError as exc:
-        raise HTTPException(status_code=409, detail={"error": "INVALID_DELIVERY_STATE", "message": str(exc)})
-    except ValueError as exc:
-        raise HTTPException(status_code=409, detail={"error": "DELIVERY_CONFIGURATION_INVALID", "message": str(exc)})
-    return {"id": str(updated.id), "status": updated.status.value, "physical_execution_confirmed": False}
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={"error": "INVALID_TRANSITION", "message": str(exc)},
+        ) from exc
+
+    await log_event(
+        db,
+        type="delivery.loading_confirmed",
+        severity=EventSeverity.INFO,
+        robot_id=str(robot.id),
+        user_id=str(current_admin.id),
+        payload={"delivery_id": delivery_id},
+    )
+    return _serialize(await _reload(db, delivery_id))
+
 
 @router.post("/{delivery_id}/confirm-pickup")
 async def confirm_pickup(
     delivery_id: str,
+    db: Annotated[Any, Depends(get_db)],
     current_user: Annotated[User, Depends(get_current_user)],
 ) -> Any:
     """
-    Confirm package pickup at destination.
-    Requirement 5.4
+    Confirm package pickup at destination. Requirement 5.4
+
+    On the ESP32 the rover verifies the recipient's OTP/QR itself and then
+    returns home. This endpoint records the hand-over the operator saw; it
+    does not pretend the backend saw a QR code.
     """
-    delivery, _robot, _destination = await _load_delivery(delivery_id)
-    if current_user.role != UserRole.ADMIN and str(delivery.requester_id) != _actor_id(current_user):
-        raise HTTPException(status_code=403, detail={"error": "DELIVERY_ACCESS_DENIED"})
+    delivery = await _load(db, delivery_id)
+    await _assert_visible(db, current_user, delivery)
+
+    if delivery.status in _IDEMPOTENT_PICKUP_STATES:
+        return _serialize(delivery)
+
+    if delivery.status == DeliveryStatus.EMERGENCY_STOP:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"error": "DELIVERY_ESTOPPED"},
+        )
+
+    robot = await db.get(Robot, delivery.robot_id)
+    if robot is None:
+        raise HTTPException(status_code=404, detail={"error": "ROBOT_NOT_FOUND"})
+
+    state_machine = DeliveryStateMachine(_bridge_for(robot))
     try:
-        if delivery.source_id:
-            # Receipt is an operator attestation, not a navigation command.
-            async with AsyncSessionLocal() as db:
-                result = await db.execute(select(Delivery).where(Delivery.id == delivery_id).with_for_update())
-                updated = result.scalar_one_or_none()
-                if updated is None:
-                    raise ValueError("Delivery not found")
-                await DeliveryStateMachine.record_source_receipt(db, updated, _actor_id(current_user))
-                await db.commit()
-        else:
-            state_machine = _require_navigation()
-            updated = await state_machine.on_pickup_confirmed(delivery_id, _actor_id(current_user))
+        await state_machine.on_pickup_confirmed(
+            delivery_id,
+            str(current_user.id),
+            send_return_goal=not _is_esp32(robot),
+            verification_method="app_confirmation",
+        )
+    except RobotUnavailable as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={"error": "ROBOT_UNREACHABLE", "message": str(exc)},
+        ) from exc
     except InvalidTransitionError as exc:
-        raise HTTPException(status_code=409, detail={"error": "INVALID_DELIVERY_STATE", "message": str(exc)})
-    except ValueError as exc:
-        code = "HOME_DESTINATION_NOT_FOUND" if "Home destination" in str(exc) else "DELIVERY_CONFIGURATION_INVALID"
-        raise HTTPException(status_code=409, detail={"error": code, "message": str(exc)})
-    return {"id": str(updated.id), "status": updated.status.value,
-            "physical_execution_confirmed": False}
+        # The telemetry poller may have already observed the rover's own
+        # verification. Refresh once before reporting a conflict.
+        refreshed = await _reload(db, delivery_id)
+        if refreshed.status in _IDEMPOTENT_PICKUP_STATES:
+            return _serialize(refreshed)
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={"error": "INVALID_TRANSITION", "message": str(exc)},
+        ) from exc
+
+    return _serialize(await _reload(db, delivery_id))
+
 
 @router.post("/{delivery_id}/cancel")
 async def cancel_delivery(
     delivery_id: str,
+    db: Annotated[Any, Depends(get_db)],
     current_admin: Annotated[User, Depends(require_admin())],
 ) -> Any:
-    """Request cancellation (ADMIN only); this does not verify physical stopping."""
-    await _load_delivery(delivery_id)
-    state_machine = _require_navigation()
+    """Cancel delivery (ADMIN only). Also asks the rover to stop its route."""
+    delivery = await _load(db, delivery_id)
+    robot = await db.get(Robot, delivery.robot_id)
+    if robot is None:
+        raise HTTPException(status_code=404, detail={"error": "ROBOT_NOT_FOUND"})
+
+    state_machine = DeliveryStateMachine(_bridge_for(robot))
     try:
-        updated = await state_machine.cancel(delivery_id, _actor_id(current_admin))
+        await state_machine.cancel(
+            delivery_id,
+            actor_id=str(current_admin.id),
+            reason="operator cancelled",
+        )
     except InvalidTransitionError as exc:
-        raise HTTPException(status_code=409, detail={"error": "INVALID_DELIVERY_STATE", "message": str(exc)})
-    except ValueError:
-        raise HTTPException(status_code=404, detail={"error": "DELIVERY_NOT_FOUND"})
-    return {"id": str(updated.id), "status": updated.status.value,
-            "physical_execution_confirmed": False,
-            "cancellation_requested": True}
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={"error": "INVALID_TRANSITION", "message": str(exc)},
+        ) from exc
+
+    if _is_esp32(robot):
+        try:
+            await _client_for(robot).cancel()
+        except Exception:
+            # The database is already correct; the rover will stop on its own
+            # timeout or when the operator reaches it.
+            pass
+
+    return _serialize(await _reload(db, delivery_id))

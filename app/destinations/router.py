@@ -9,8 +9,7 @@ from __future__ import annotations
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
-from pydantic import BaseModel
-from sqlalchemy import select
+from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth.dependencies import get_current_user, require_role
@@ -22,6 +21,8 @@ from app.destinations.service import (
     HomeProtectedError,
     InvalidCoordinatesError,
     MapNotFoundError,
+    RobotNotFoundError,
+    RouteSlotConflictError,
     create_destination,
     delete_destination,
     get_destination,
@@ -47,8 +48,12 @@ class DestinationResponse(BaseModel):
     x: float
     y: float
     theta: float
-    map_id: str
+    map_id: str | None = None
     robot_id: str | None = None
+    route_slot: int | None = None
+    route_steps: int | None = None
+    route_checkpoints: int | None = None
+    route_room: int | None = None
     is_home: bool
     created_at: str
     updated_at: str
@@ -63,7 +68,12 @@ class DestinationResponse(BaseModel):
             x=obj.x,
             y=obj.y,
             theta=obj.theta,
-            map_id=str(obj.map_id),
+            map_id=str(obj.map_id) if obj.map_id else None,
+            robot_id=str(obj.robot_id) if obj.robot_id else None,
+            route_slot=obj.route_slot,
+            route_steps=obj.route_steps,
+            route_checkpoints=obj.route_checkpoints,
+            route_room=obj.route_room,
             is_home=obj.is_home,
             created_at=obj.created_at.isoformat(),
             updated_at=obj.updated_at.isoformat(),
@@ -72,10 +82,12 @@ class DestinationResponse(BaseModel):
 
 class CreateDestinationRequest(BaseModel):
     name: str
-    map_id: str
-    x: float
-    y: float
-    theta: float
+    map_id: str | None = None
+    robot_id: str | None = None
+    route_slot: int | None = Field(default=None, ge=0)
+    x: float = 0.0
+    y: float = 0.0
+    theta: float = 0.0
     is_home: bool = False
 
 
@@ -109,6 +121,8 @@ async def create(
             db,
             name=body.name,
             map_id=body.map_id,
+            robot_id=body.robot_id,
+            route_slot=body.route_slot,
             x=body.x,
             y=body.y,
             theta=body.theta,
@@ -119,6 +133,16 @@ async def create(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail={"error": "MAP_NOT_FOUND", "message": str(exc)},
+        )
+    except RobotNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"error": "ROBOT_NOT_FOUND", "message": str(exc)},
+        )
+    except RouteSlotConflictError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"error": "ROUTE_SLOT_IN_USE", "message": str(exc)},
         )
     except InvalidCoordinatesError as exc:
         raise HTTPException(
@@ -133,23 +157,15 @@ async def list_all(
     db: Annotated[AsyncSession, Depends(get_db)],
     current_user: Annotated[User, Depends(get_current_user)],
     map_id: str | None = Query(default=None),
+    robot_id: str | None = Query(default=None),
+    current_user: User = _admin,
 ) -> list[DestinationResponse]:
     """
-    List all destinations, optionally filtered by map_id (Requirement 4.5).
+    List all destinations, optionally filtered by map_id or robot_id
+    (Requirement 4.5).
     """
-    robot_ids: list[str] | None = None
-    if current_user.role != UserRole.ADMIN:
-        access_result = await db.execute(
-            select(UserRobotAccess.robot_id).where(
-                UserRobotAccess.user_id == str(current_user.id)
-            )
-        )
-        robot_ids = [str(robot_id) for robot_id in access_result.scalars().all()]
-    destinations = await list_destinations(db, map_id=map_id, robot_ids=robot_ids)
-    map_ids = {d.map_id for d in destinations}
-    maps = (await db.execute(select(MappingSession).where(MappingSession.id.in_(map_ids)))).scalars().all() if map_ids else []
-    robots_by_map = {str(m.id): str(m.robot_id) for m in maps}
-    return [DestinationResponse.from_orm(d).model_copy(update={"robot_id": robots_by_map.get(str(d.map_id))}) for d in destinations]
+    destinations = await list_destinations(db, map_id=map_id, robot_id=robot_id)
+    return [DestinationResponse.from_orm(d) for d in destinations]
 
 
 @router.get("/{destination_id}", response_model=DestinationResponse)

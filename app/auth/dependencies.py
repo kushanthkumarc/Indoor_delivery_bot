@@ -94,28 +94,34 @@ async def get_current_session(
             detail={"error": "ACCOUNT_DISABLED"},
         )
 
-    return AuthenticatedSession(user=user, session_id=session_id, expires_at=expires_at)
+    return user
 
 
-async def get_current_user(
-    session: Annotated[AuthenticatedSession, Depends(get_current_session)],
-) -> User:
-    """Compatibility dependency for handlers that need the user model only."""
-    return session.user
+def is_admin_role(role: UserRole | str | None) -> bool:
+    """ADMIN and SUPER_ADMIN both pass administrative checks."""
+    value = role.value if isinstance(role, UserRole) else role
+    return value in (UserRole.ADMIN.value, UserRole.SUPER_ADMIN.value)
 
 
 def require_role(*roles: UserRole):
     """
     Dependency factory: ensure the current user has one of the given roles.
 
+    SUPER_ADMIN is always accepted wherever ADMIN is accepted, so adding the
+    tier never locks the owner out of administrative screens.
+
     Usage: Depends(require_role(UserRole.ADMIN))
     Raises HTTP 403 for insufficient role (Requirement 1.7).
     """
 
+    allowed = set(roles)
+    if UserRole.ADMIN in allowed:
+        allowed.add(UserRole.SUPER_ADMIN)
+
     async def _check(
         current_user: Annotated[User, Depends(get_current_user)],
     ) -> User:
-        if current_user.role not in roles:
+        if current_user.role not in allowed:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail={"error": "FORBIDDEN"},
@@ -125,20 +131,9 @@ def require_role(*roles: UserRole):
     return _check
 
 
-def require_session_role(*roles: UserRole):
-    """Role check that preserves the authenticated session for session-bound flows."""
-
-    async def _check(
-        session: Annotated[AuthenticatedSession, Depends(get_current_session)],
-    ) -> AuthenticatedSession:
-        if session.user.role not in roles:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail={"error": "FORBIDDEN"},
-            )
-        return session
-
-    return _check
+def require_super_admin():
+    """Only the top tier may create or modify ADMIN accounts."""
+    return require_role(UserRole.SUPER_ADMIN)
 
 
 def require_admin():

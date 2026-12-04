@@ -49,6 +49,7 @@ class ModeResponse(BaseModel):
 
     mode: ControlMode
     safety_state: SafetyState
+    physical_execution_confirmed: bool = False
 
 
 class EmergencyStopRequest(BaseModel):
@@ -66,10 +67,9 @@ class SafetyStateResponse(BaseModel):
         False,
         description="Whether explicit mode re-selection is required",
     )
-    physical_execution_confirmed: bool = Field(
-        False,
-        description="False unless a supported physical transport explicitly confirms execution",
-    )
+    # The backend can confirm it sent the stop, not that the motors physically
+    # stopped. The Android UI keeps this distinction visible.
+    physical_execution_confirmed: bool = False
 
 
 # ---------------------------------------------------------------------------

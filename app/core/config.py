@@ -82,6 +82,26 @@ class Settings(BaseSettings):
     # Robot authentication
     ROBOT_API_KEY: str = "change-me-robot-key"
 
+    # ESP32 rover gateway (see docs/ESP32_INTEGRATION.md)
+    # The rover is an access point and always answers on 192.168.4.1 while
+    # the laptop is joined to the SMART-MATE Wi-Fi network.
+    ROBOT_BASE_URL: str = "http://192.168.4.1"
+    ROBOT_HTTP_TIMEOUT_S: float = 2.0
+    TELEMETRY_POLL_MS: int = 500
+    TELEMETRY_ENABLED: bool = True
+    AUTO_PROVISION_ROBOT: bool = True
+    AUTO_ROBOT_NAME: str = "SMART-MATE Rover"
+    DEFAULT_ROBOT_PLATFORM: str = "ESP32"
+    ROUTE_SYNC_INTERVAL_S: int = 30
+    # rosbridge is only needed for Nav2 robots. Leave it unset to let the
+    # backend decide from the platform of the configured rover.
+    ROSBRIDGE_ENABLED: bool | None = None
+
+    # Demo resilience. Set RATE_LIMIT_FAIL_OPEN=false for production so a
+    # dead Redis fails closed instead of allowing logins.
+    RATE_LIMIT_FAIL_OPEN: bool = True
+    COOKIE_SECURE: bool = False
+
     # First admin seeding
     ADMIN_EMAIL: EmailStr = "admin@example.com"
     ADMIN_PASSWORD: str = "change-me-admin-password"

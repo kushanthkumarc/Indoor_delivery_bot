@@ -228,6 +228,11 @@ async def create_user(
     admin: User = _require_admin,
 ) -> UserResponse:
     """Create a new user account (Requirement 1.2)."""
+    if body.role in (UserRole.ADMIN, UserRole.SUPER_ADMIN) and admin.role != UserRole.SUPER_ADMIN:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"error": "SUPER_ADMIN_REQUIRED"},
+        )
     existing = await db.execute(select(User).where(User.email == body.email))
     if existing.scalar_one_or_none():
         raise HTTPException(
@@ -283,6 +288,14 @@ async def update_user(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail={"error": "USER_NOT_FOUND"})
 
     if body.role is not None:
+        if (
+            body.role in (UserRole.ADMIN, UserRole.SUPER_ADMIN)
+            or user.role in (UserRole.ADMIN, UserRole.SUPER_ADMIN)
+        ) and admin.role != UserRole.SUPER_ADMIN:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={"error": "SUPER_ADMIN_REQUIRED"},
+            )
         old_role = user.role
         user.role = body.role
         await _log(
