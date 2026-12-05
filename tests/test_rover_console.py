@@ -166,6 +166,9 @@ class FakeDB:
     def add(self, obj):
         self.objs[(type(obj).__name__, getattr(obj, "robot_id", None))] = obj
 
+    async def commit(self):
+        self.commits = getattr(self, 'commits', 0) + 1
+
     async def delete(self, obj):
         self.objs.pop((type(obj).__name__, obj.robot_id), None)
 
@@ -302,6 +305,7 @@ def test_link_management_validates_the_address(env):
     env.c.app.dependency_overrides[get_db] = _db_with_robot
     ok = env.c.put("/rover/robots/r1/link", json={"base_url": "http://192.168.4.1/"})
     assert ok.status_code == 200 and ok.json()["base_url"] == "http://192.168.4.1"
+    assert db.commits == 1                                      # committed before the response, not after
     bad = env.c.put("/rover/robots/r1/link", json={"base_url": "http://evil.example.com"})
     assert bad.status_code == 422 and bad.json()["detail"]["error"] == "INVALID_ROVER_URL"
     env.state["user"] = USER

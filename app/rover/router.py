@@ -110,6 +110,7 @@ async def set_link(robot_id: str, body: LinkBody, db: DB, admin: Admin) -> dict:
     else:
         link.base_url = url
     await log_event(db, type="rover.link_set", robot_id=robot_id, user_id=str(admin.id), payload={"base_url": url})
+    await db.commit()                          # visible to the very next request, not after the response is sent
     await rover_runtime.forget(robot_id)       # new address -> fresh client and connection state
     return {"robot_id": robot_id, "base_url": url}
 
@@ -125,6 +126,7 @@ async def delete_link(robot_id: str, db: DB, admin: Admin) -> Response:
     link = await _link(db, robot_id)
     await db.delete(link)
     await log_event(db, type="rover.link_removed", robot_id=robot_id, user_id=str(admin.id), payload={})
+    await db.commit()
     await rover_runtime.forget(robot_id)
     return Response(status_code=204)
 
