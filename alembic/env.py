@@ -23,6 +23,7 @@ from app.db.session import (  # noqa: E402
 
 # Models must be imported for autogenerate to pick them up.
 from app.db import models as _models  # noqa: F401
+from app.rover import models as _rover_models  # noqa: F401
 
 target_metadata = Base.metadata
 
