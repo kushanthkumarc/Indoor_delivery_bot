@@ -111,6 +111,13 @@ class Settings(BaseSettings):
     ROBOT_COMMAND_TTL_S: float = 15.0
     ROBOT_COMMAND_ACK_TIMEOUT_S: float = 5.0
 
+    # SMART-MATE ESP32 rover reached directly over the LAN (see docs/ROVER_CONSOLE.md). Off by default.
+    ROVER_LAN_ENABLED: bool = False
+    ROVER_POLL_INTERVAL_S: float = 1.0
+    ROVER_REQUEST_TIMEOUT_S: float = 3.0
+    ROVER_ESP32_USER: str = ""        # only if the rover sketch has REQUIRE_LOGIN / SM_MANAGED enabled
+    ROVER_ESP32_PASSWORD: str = ""
+
     @model_validator(mode="after")
     def validate_robot_freshness_thresholds(self) -> "Settings":
         if self.HEARTBEAT_TIMEOUT_S <= 0:

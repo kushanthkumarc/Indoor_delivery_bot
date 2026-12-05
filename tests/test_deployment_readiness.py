@@ -103,6 +103,73 @@ def test_deployment_checker_redacts_invalid_environment_values(tmp_path):
     assert "invalid-boolean-do-not-print-this" not in result.stdout + result.stderr
 
 
+def test_alembic_configuration_preserves_url_encoded_credentials():
+    import ast
+    from configparser import ConfigParser
+    from pathlib import Path
+
+    project = Path(__file__).resolve().parents[1]
+    tree = ast.parse((project / "alembic" / "env.py").read_text(encoding="utf-8"))
+    statement = next(node for node in tree.body if isinstance(node, ast.Expr)
+                     and isinstance(node.value, ast.Call)
+                     and isinstance(node.value.func, ast.Attribute)
+                     and node.value.func.attr == "set_main_option"
+                     and node.value.args[0].value == "sqlalchemy.url")
+    parser = ConfigParser()
+    parser.add_section("alembic")
+    config = SimpleNamespace(set_main_option=lambda name, value: parser.set("alembic", name, value))
+    url = "mysql+aiomysql://user:encoded%40password%25@db.example/robots"
+    # Exercise the actual env.py assignment without requiring a database or
+    # importing the migration runtime, using its underlying ConfigParser behavior.
+    exec(compile(ast.Module(body=[statement], type_ignores=[]), "alembic/env.py", "exec"),
+         {"config": config, "_clean_url": url})
+    assert parser.get("alembic", "sqlalchemy.url") == url
+
+
+@pytest.mark.parametrize("tls", [False, True])
+def test_alembic_engine_passes_tls_as_driver_connect_args(monkeypatch, tls):
+    import runpy
+    import ssl
+    from configparser import ConfigParser
+    from pathlib import Path
+    import alembic
+    import sqlalchemy.ext.asyncio as async_module
+    import app.db.session as session_module
+
+    parser = ConfigParser()
+    parser.add_section("alembic")
+    config = SimpleNamespace(
+        config_file_name=None, config_ini_section="alembic",
+        set_main_option=lambda name, value: parser.set("alembic", name, value),
+        get_section=lambda name, default: dict(parser.items(name)),
+    )
+    monkeypatch.setattr(alembic, "context", SimpleNamespace(config=config, is_offline_mode=lambda: False), raising=False)
+    options = {"ssl": ssl.create_default_context()} if tls else {}
+    monkeypatch.setattr(session_module, "_normalize_database_url", lambda _url:
+                        ("mysql+aiomysql://user:encoded%40password@db.example/robots", options))
+    real_factory = async_module.async_engine_from_config
+    run_sync = AsyncMock()
+    dispose = AsyncMock()
+
+    class ConnectionContext:
+        async def __aenter__(self): return SimpleNamespace(run_sync=run_sync)
+        async def __aexit__(self, *_args): return None
+
+    def factory(configuration, **kwargs):
+        assert "sqlalchemy.ssl" not in configuration
+        assert kwargs["connect_args"] is options
+        # Exercise the real SQLAlchemy argument validation without opening any
+        # connection. The previous sqlalchemy.ssl configuration raises here.
+        real_engine = real_factory(configuration, **kwargs)
+        real_engine.sync_engine.dispose()
+        return SimpleNamespace(connect=ConnectionContext, dispose=dispose)
+
+    monkeypatch.setattr(async_module, "async_engine_from_config", factory)
+    runpy.run_path(str(Path(__file__).resolve().parents[1] / "alembic" / "env.py"))
+    run_sync.assert_awaited_once()
+    dispose.assert_awaited_once()
+
+
 @pytest.mark.asyncio
 async def test_public_registration_always_creates_user():
     class Result:
@@ -156,7 +223,7 @@ async def test_cloud_startup_skips_ros_client_and_keeps_telemetry_unasserted(mon
 
     monkeypatch.setattr(main_module, "settings", SimpleNamespace(
         ROSBRIDGE_ENABLED=False, RUN_MIGRATIONS_ON_STARTUP=False,
-        ROBOT_COMMAND_CHANNEL_ENABLED=False,
+        ROBOT_COMMAND_CHANNEL_ENABLED=False, ROVER_LAN_ENABLED=False,
     ))
     monkeypatch.setattr(main_module, "validate_production_settings", lambda: True)
     monkeypatch.setattr(main_module, "AsyncSessionLocal", Session)

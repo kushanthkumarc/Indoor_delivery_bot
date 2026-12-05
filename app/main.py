@@ -13,6 +13,7 @@ from app.delivery.router import router as delivery_router
 from app.destinations.router import router as destinations_router
 from app.events.router import router as events_router
 from app.mapping.router import router as mapping_router
+from app.rover.router import router as rover_router
 from app.safety.router import router as safety_router
 from app.auth.service import hash_password
 from app.core.config import settings, validate_production_settings, ProductionConfigurationError
@@ -50,6 +51,7 @@ app.include_router(dashboard_router)
 app.include_router(destinations_router)
 app.include_router(safety_router)
 app.include_router(delivery_router)
+app.include_router(rover_router)
 
 # ---------------------------------------------------------------------------
 # Startup / shutdown
@@ -81,6 +83,10 @@ async def on_startup() -> None:
         safety_manager.set_hub(hub)
         from app.dashboard.service import status_service
         status_service.start_monitor()
+        if settings.ROVER_LAN_ENABLED:
+            from app.rover.service import rover_runtime
+            rover_runtime.start()
+            logger.info("SMART-MATE LAN rover poller enabled")
 
         if settings.ROBOT_COMMAND_CHANNEL_ENABLED:
             from app.delivery import router as delivery_module
@@ -144,6 +150,8 @@ async def on_shutdown() -> None:
     # Stop heartbeat monitor
     from app.dashboard.service import status_service
     status_service.stop_monitor()
+    from app.rover.service import rover_runtime
+    await rover_runtime.stop()
     
     if hasattr(app.state, "rosbridge_client") and app.state.rosbridge_client:
         app.state.rosbridge_client.stop()
